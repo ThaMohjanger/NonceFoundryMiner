@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+*.log
+*.json
+.env
+.ruff_cache/
+/target/

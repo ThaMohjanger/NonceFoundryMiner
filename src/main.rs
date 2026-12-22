@@ -1,0 +1,554 @@
+mod dashboard;
+mod gpu;
+mod pool;
+use anyhow::{bail, ensure, Context, Result};
+use futures_util::StreamExt;
+use gpu::Gpu;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, IsTerminal, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    time::{sleep, timeout},
+};
+use tokio_util::codec::{FramedRead, LinesCodec};
+const RANGE: u64 = 1 << 32;
+const WAIT: Duration = Duration::from_secs(10);
+
+fn word(v: &Value) -> Result<[u8; 32]> {
+    let mut w = [0; 32];
+    hex::decode_to_slice(v.as_str().context("missing hex field")?, &mut w)?;
+    Ok(w)
+}
+fn header(a: &Value) -> Result<[u8; 127]> {
+    let mut p = [0u8; 127];
+    p[..11].copy_from_slice(b"QTMC_POW_V1");
+    let v = u32::try_from(a[1].as_u64().context("version")?)?;
+    p[11..15].copy_from_slice(&v.to_le_bytes());
+    p[15..23].copy_from_slice(&a[2].as_u64().context("height")?.to_le_bytes());
+    p[23..55].copy_from_slice(&word(&a[3])?);
+    p[55..87].copy_from_slice(&word(&a[4])?);
+    p[87..95].copy_from_slice(&a[5].as_u64().context("timestamp")?.to_le_bytes());
+    p[95..].copy_from_slice(&word(&a[6])?);
+    Ok(p)
+}
+fn valid(a: &str) -> bool {
+    a.strip_prefix("qtmc1").is_some_and(|s| {
+        s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(65)
+        .collect()
+}
+fn colors() -> bool {
+    if !io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::*;
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        GetConsoleMode(h, &mut mode) != 0
+            && SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+struct Stats {
+    start: Instant,
+    last: Instant,
+    work: u64,
+    good: u64,
+    bad: u64,
+    credited: f64,
+    ms: u128,
+    block: u64,
+    jobs: u64,
+    history: VecDeque<(Instant, u64)>,
+    events: VecDeque<String>,
+    ansi: bool,
+    worker: String,
+    idx: usize,
+    diff: f64,
+    chart: VecDeque<f64>,
+    endpoint: String,
+    fee_work: u64,
+    donation: bool,
+    bus: Option<u32>,
+    sensors: dashboard::Sensors,
+}
+impl Stats {
+    fn new(name: &str, worker: &str, idx: usize) -> Self {
+        let t = Instant::now();
+        Self {
+            start: t,
+            last: t,
+            work: 0,
+            good: 0,
+            bad: 0,
+            credited: 0.,
+            ms: 0,
+            block: 0,
+            jobs: 0,
+            history: VecDeque::from([(t, 0)]),
+            events: VecDeque::new(),
+            ansi: colors(),
+            worker: worker.to_string(),
+            idx,
+            diff: 0.,
+            chart: VecDeque::new(),
+            endpoint: pool::DEFAULT.into(),
+            fee_work: 0,
+            donation: false,
+            bus: None,
+            sensors: dashboard::sensors(name),
+        }
+    }
+    fn event(&mut self, s: &str) {
+        let line = format!(
+            "{}   {}",
+            dashboard::clock(self.start.elapsed().as_secs()),
+            clean(s)
+        );
+        if !self.ansi {
+            println!("{line}")
+        }
+        self.events.push_front(line);
+        self.events.truncate(10);
+    }
+    fn show(&mut self, name: &str, waiting: usize, state: &str) {
+        if self.last.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let t = Instant::now();
+        self.last = t;
+        self.history.push_back((t, self.work));
+        if self.history.len() > 182 {
+            self.history.pop_front();
+        }
+        let rate = |span: f64| {
+            let (at, n) = self
+                .history
+                .iter()
+                .min_by_key(|(i, _)| {
+                    ((t.duration_since(*i).as_secs_f64() - span).abs() * 1000.) as u64
+                })
+                .unwrap();
+            (self.work - *n) as f64 / t.duration_since(*at).as_secs_f64().max(0.001) / 1e9
+        };
+        let rates = [rate(10.) * 1000., rate(60.) * 1000., rate(180.) * 1000.];
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = std::env::var_os("QTMC_STATS_DIR") {
+            let path = std::path::PathBuf::from(dir).join(format!("gpu-{}.json", self.idx));
+            let tmp = path.with_extension("tmp");
+            let data = json!({"idx":self.idx,"bus":self.bus,"mhs":rates[0],"up":self.start.elapsed().as_secs(),"good":self.good,"bad":self.bad});
+            if let Err(e) =
+                std::fs::write(&tmp, data.to_string()).and_then(|_| std::fs::rename(tmp, path))
+            {
+                eprintln!("Stats write failed: {e}");
+            }
+        }
+        self.chart.push_back(rates[0]);
+        if self.chart.len() > 90 {
+            self.chart.pop_front();
+        }
+        if self.ansi {
+            dashboard::draw(self, name, waiting, state, rates);
+        } else {
+            println!(
+                "{state}  {:.2} MH/s  Accepted {}  Rejected {}  Pending {}  RTT {} ms",
+                rates[0], self.good, self.bad, waiting, self.ms
+            );
+        }
+    }
+}
+async fn send(
+    w: &mut (impl AsyncWrite + Unpin),
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<()> {
+    let mut msg =
+        serde_json::to_vec(&json!({"id":id,"method":format!("mining.{method}"),"params":params}))?;
+    msg.push(b'\n');
+    timeout(WAIT, w.write_all(&msg)).await??;
+    Ok(())
+}
+async fn session(
+    g: &mut Gpu,
+    worker: &str,
+    stats: &mut Stats,
+    stop: &AtomicBool,
+    pool: &pool::Pool,
+    budget: u64,
+) -> Result<()> {
+    let start = stats.work;
+    let stream = pool.connect().await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let mut lines = FramedRead::new(r, LinesCodec::new_with_max_length(16384));
+    send(
+        &mut w,
+        1,
+        "subscribe",
+        json!(["NonceFoundryMiner/1.0", "vardiff/1"]),
+    )
+    .await?;
+    let sub: Value = serde_json::from_str(&timeout(WAIT, lines.next()).await?.context("closed")??)?;
+    let s = &sub["result"];
+    ensure!(s[0] == "qtmc/1" && s[2] == 4, "invalid subscription");
+    let prefix = s[1].as_str().context("prefix")?;
+    ensure!(prefix.len() == 8, "prefix length");
+    let base = (u32::from_str_radix(prefix, 16)? as u64) << 32;
+    send(&mut w, 2, "authorize", json!([worker, "x"])).await?;
+    let auth: Value =
+        serde_json::from_str(&timeout(WAIT, lines.next()).await?.context("closed")??)?;
+    ensure!(
+        auth["id"] == 2 && auth["result"] == true,
+        "authorization failed: {}",
+        clean(&auth["error"].to_string())
+    );
+    stats.event(&format!(
+        "Authorized / {}",
+        clean(s[3].as_str().unwrap_or("qtmc/1"))
+    ));
+    let mut target = None;
+    let mut job = Value::Null;
+    let mut offset = RANGE;
+    let mut weight = 0f64;
+    let mut pending = HashMap::<u64, (Instant, f64)>::new();
+    let mut seq = 2u64;
+    let mut last_msg = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let remaining = budget - (stats.work - start);
+        if remaining == 0 && pending.is_empty() {
+            break;
+        }
+        let ready = remaining > 0 && offset < RANGE && pending.len() < 64;
+        stats.show(
+            &g.name,
+            pending.len(),
+            if ready { "Mining" } else { "Waiting" },
+        );
+        ensure!(
+            last_msg.elapsed().as_secs() < 30
+                && pending.values().all(|(at, _)| at.elapsed().as_secs() < 30),
+            "pool timeout"
+        );
+        let line = tokio::select! {
+            biased;
+            line=lines.next()=>Some(line),
+            _=std::future::ready(()),if ready=>None,
+            _=sleep(Duration::from_millis(100)),if !ready=>continue,
+        };
+        if let Some(line) = line {
+            let msg: Value = serde_json::from_str(&line.context("pool disconnected")??)?;
+            last_msg = Instant::now();
+            let a = &msg["params"];
+            match msg["method"].as_str() {
+                Some("mining.set_target") => {
+                    let t = word(&a[0])?;
+                    ensure!(
+                        t[..2] == [0, 0] && t[2] < 16 && t != [0; 32],
+                        "invalid share difficulty"
+                    );
+                    target = Some(t)
+                }
+                Some("mining.notify") if *a != job => {
+                    let t = target.context("missing target")?;
+                    let p = header(a)?;
+                    g.load(p, t)?;
+                    weight = 2f64.powi(256) / (t.iter().fold(0., |v, b| v * 256. + *b as f64) + 1.);
+                    offset = 0;
+                    job = a.clone();
+                    stats.jobs += 1;
+                    stats.diff = weight;
+                    let height = a[2].as_u64().unwrap();
+                    if stats.block != height {
+                        stats.event(&format!(
+                            "NEW JOB    block {height}   diff {:.2}G",
+                            weight / 1e9
+                        ));
+                    }
+                    stats.block = height;
+                }
+                _ => {
+                    if let Some((at, value)) = msg["id"].as_u64().and_then(|id| pending.remove(&id))
+                    {
+                        stats.ms = at.elapsed().as_millis();
+                        if stats.donation {
+                            stats.event(if msg["result"] == true {
+                                "DEV ACCEPT"
+                            } else {
+                                "DEV REJECT"
+                            });
+                        } else if msg["result"] == true {
+                            stats.good += 1;
+                            stats.credited += value;
+                            stats.event(&format!("ACCEPT #{}   {} ms", stats.good, stats.ms))
+                        } else {
+                            stats.bad += 1;
+                            stats.event(&format!("REJECT {}", msg["error"]))
+                        }
+                    }
+                }
+            }
+        } else {
+            let size = g.batch.min(remaining.min(RANGE) as usize);
+            let hits = g.scan(base + offset, size, false)?;
+            offset += size as u64;
+            stats.work += size as u64;
+            if stats.donation {
+                stats.fee_work += size as u64;
+            }
+            for n in hits {
+                seq += 1;
+                send(
+                    &mut w,
+                    seq,
+                    "submit",
+                    json!([worker, job[0], format!("{:08x}", n as u32)]),
+                )
+                .await?;
+                pending.insert(seq, (Instant::now(), weight));
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let mut endpoint = pool::DEFAULT.to_owned();
+    let mut args = std::env::args().skip(1);
+    let mut addr = String::new();
+    let mut worker = "gpu".to_owned();
+    let mut idx = 0usize;
+    let mut test = false;
+    let mut list = false;
+    let mut tune = true;
+    let mut portable = false;
+    let mut preview = false;
+    let mut bench = 0u64;
+    let mut seconds = 0;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--version" | "-V" => {
+                println!(
+                    "NonceFoundry Miner v{} | qtmc | dev fee {}",
+                    env!("CARGO_PKG_VERSION"),
+                    pool::FEE
+                );
+                return Ok(());
+            }
+            "--algo" | "-a" => ensure!(
+                args.next().as_deref() == Some("qtmc"),
+                "Supported algorithm: qtmc"
+            ),
+            "--pool" => endpoint = args.next().context("pool")?,
+            "--address" => addr = args.next().context("address")?,
+            "--worker" => worker = args.next().context("worker")?,
+            "--device" => idx = args.next().context("index")?.parse()?,
+            "--bench" => bench = args.next().context("duration")?.parse()?,
+            "--seconds" => seconds = args.next().context("duration")?.parse()?,
+            "--no-tune" => tune = false,
+            "--portable" => portable = true,
+            "--test" => test = true,
+            "--list" => list = true,
+            "--preview" => preview = true,
+            "--help" | "-h" => {
+                println!("NonceFoundry Miner v1 | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [--pool HOST:PORT] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE);
+                return Ok(());
+            }
+            _ => bail!("Unknown option {a}"),
+        }
+    }
+    let pool = pool::Pool::parse(&endpoint)?;
+    if preview {
+        let mut stats = Stats::new("Preview", "rig01", 0);
+        stats.endpoint = pool.label();
+        stats.start = Instant::now() - Duration::from_secs(60);
+        stats.work = 12_600_000_000;
+        stats.good = 5;
+        stats.ms = 20;
+        stats.jobs = 30;
+        stats.block = 12345;
+        stats.credited = 12884901888.;
+        stats.diff = 2147483648.;
+        stats.chart = VecDeque::from([120., 150., 200., 202., 215., 185., 205., 212., 210.]);
+        stats.ansi = true;
+        stats.event("PREVIEW    Example data / offline");
+        println!(
+            "{}",
+            dashboard::frame(
+                &stats,
+                "Example GPU",
+                0,
+                "Preview",
+                [210., 209., 210.],
+                90,
+                24
+            )
+        );
+        return Ok(());
+    }
+    let devices = gpu::devices().context("Check your OpenCL loader and AMD or NVIDIA driver")?;
+    for (i, d) in devices.iter().enumerate() {
+        println!("[{i}] {}", d.name()?)
+    }
+    if list {
+        return Ok(());
+    }
+    let device = devices
+        .get(idx)
+        .context("No matching AMD or NVIDIA GPU. Check the OpenCL driver and --device index.")?;
+    if !test && bench == 0 {
+        if addr.is_empty() {
+            print!("Public QTMC payout address > ");
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut addr)?;
+            addr = addr.trim().to_owned();
+        }
+        ensure!(valid(&addr), "Invalid QTMC address");
+        ensure!(
+            (1..=32).contains(&worker.len())
+                && worker
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Invalid worker"
+        );
+    }
+    let mut g = Gpu::select(device, portable, tune)?;
+    if test {
+        return Ok(());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+    if bench > 0 {
+        let start = Instant::now();
+        let mut n = 0u64;
+        while start.elapsed().as_secs() < bench && !stop.load(Ordering::Relaxed) {
+            g.scan(n & 0xffffffff, g.batch, false)?;
+            n += g.batch as u64;
+        }
+        println!(
+            "Benchmark {:.3} MH/s",
+            n as f64 / start.elapsed().as_secs_f64() / 1e6
+        );
+        return Ok(());
+    }
+    let collect = pool::ENABLED && addr != pool::DONATION;
+    let mut cycle = pool::Cycle::default();
+    let dev = format!("{}.dev", pool::DONATION);
+    println!("Pool {} | Dev fee {}", pool.label(), pool::FEE);
+    let mut stats = Stats::new(&g.name, &worker, idx);
+    stats.bus = match device.vendor_id()? {
+        0x10de => device.pci_bus_id_nv().ok(),
+        0x1002 => device.pci_bus_id_amd().ok(),
+        _ => None,
+    };
+    stats.endpoint = pool.label();
+    if stats.ansi {
+        print!("\x1b[2J\x1b[H");
+    }
+    let user = format!("{addr}.{worker}");
+    if seconds > 0 {
+        let flag = stop.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(seconds)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+    }
+    while !stop.load(Ordering::Relaxed) {
+        let before = stats.work;
+        stats.donation = cycle.donation;
+        let (account, budget) = if collect {
+            (
+                if cycle.donation { &dev } else { &user },
+                cycle.limit() - cycle.done,
+            )
+        } else {
+            (&user, u64::MAX)
+        };
+        stats.event(if cycle.donation {
+            "Dev fee 1% / connecting"
+        } else {
+            "User / connecting"
+        });
+        let result = if cycle.donation {
+            timeout(
+                Duration::from_secs(180),
+                session(&mut g, account, &mut stats, &stop, &pool, budget),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("fee timeout")))
+        } else {
+            session(&mut g, account, &mut stats, &stop, &pool, budget).await
+        };
+        if collect {
+            cycle.advance(stats.work - before, result.is_err());
+        }
+        if let Err(e) = result {
+            if stats.donation {
+                stats.event("Fee unavailable / returning to user");
+                continue;
+            }
+            stats.event(&format!("Retry in 10 s: {e}"));
+            for _ in 0..100 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                stats.show(&g.name, 0, "Reconnecting");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    println!("\nStopped. Accepted {}  Rejected {}", stats.good, stats.bad);
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_one() {
+        let v = include_str!("vector.txt")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let mut raw = hex::decode(v[0]).unwrap();
+        raw.reverse();
+        let a = json!([
+            "work",
+            1,
+            1,
+            hex::encode(&raw[23..55]),
+            hex::encode(&raw[55..87]),
+            1797109352,
+            hex::encode(&raw[95..]),
+            true
+        ]);
+        let h = header(&a).unwrap();
+        assert_eq!(hex::encode(gpu::hash(&h, 5108908)), v[2]);
+    }
+    #[test]
+    fn addresses() {
+        assert!(valid(&format!("qtmc1{}", "a".repeat(40))));
+        assert!(!valid("qtmc1"));
+        assert!(!valid(&"a".repeat(45)));
+    }
+}
