@@ -4,19 +4,53 @@
 
 [Windows ZIP](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/NonceFoundryMiner-1.0.0-windows-x64.zip) · [HiveOS package](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/noncefoundryminer-1.0.0.tar.gz) · [Release and checksums](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/tag/v1.0.0)
 
-## Windows
+## Windows quick start
 
-1. Install the GPU driver with OpenCL support. Extract the ZIP.
-2. Run **noncefoundryminer.exe** and enter your public QTMC address.
-3. Look for **ACCEPT**. Press Ctrl+C to stop.
+You can start the miner from Command Prompt (CMD) or PowerShell. Both run the same unsigned Windows executable. If you prefer to review and compile the code yourself, see [Build from source](#build-from-source).
 
-Default pool: noncefoundry.online:3443 (TLS). Use a public address only. The Windows executable is unsigned.
+### 1. Check the ZIP before extracting it
 
-~~~powershell
+Download the Windows ZIP above. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v1.0.0**.
+
+~~~bat
+certutil -hashfile NonceFoundryMiner-1.0.0-windows-x64.zip SHA256
+~~~
+
+Compare the result with the Windows ZIP entry in [SHA256SUMS.txt](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/SHA256SUMS.txt). Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
+
+### 2. Choose a GPU
+
+Install your AMD or NVIDIA driver with OpenCL support. Extract the ZIP, open the folder containing `noncefoundryminer.exe` and type `cmd` in the address bar again. List your GPUs and note the device number.
+
+~~~bat
 .\noncefoundryminer.exe --list
+~~~
+
+### 3. Start mining
+
+Open [Getting Started](https://noncefoundry.online/qtmc/start#setup), choose PPLNS or SOLO, enter your **public** QTMC address and worker name, then select Windows and your GPU number. Choose **Copy command**, paste into CMD and press Enter. Never enter a private key or recovery phrase.
+
+To edit a command by hand, replace `YOUR_QTMC_ADDRESS`, `rig01` and the device number below. Both ports use TLS by default.
+
+**PPLNS · shared rewards · port 3443**
+
+~~~bat
+.\noncefoundryminer.exe -a qtmc --pool noncefoundry.online:3443 --address YOUR_QTMC_ADDRESS --worker rig01 --device 0
+~~~
+
+**SOLO · reward goes to the block finder after the pool fee · port 3444**
+
+~~~bat
+.\noncefoundryminer.exe -a qtmc --pool noncefoundry.online:3444 --address YOUR_QTMC_ADDRESS --worker rig01 --device 0
+~~~
+
+Look for **ACCEPT** in the terminal. Check your [miner dashboard](https://noncefoundry.online/qtmc/miner) using your public address. Press **Ctrl+C** to stop.
+
+Optional checks before mining
+
+~~~bat
 .\noncefoundryminer.exe --test
 .\noncefoundryminer.exe --bench 30
-.\noncefoundryminer.exe -a qtmc --pool noncefoundry.online:3443 --address YOUR_QTMC_ADDRESS --worker rig01 --device 0
 ~~~
 
 ## HiveOS custom miner
@@ -34,7 +68,7 @@ https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/nonce
 | Miner name | `noncefoundryminer` |
 | Hash algorithm | `qtmc` if available. The binary defaults to QTMC. |
 | Wallet and worker template | `%WAL%.%WORKER_NAME%` |
-| Pool URL | `noncefoundry.online:3443` |
+| Pool URL | PPLNS `noncefoundry.online:3443` or SOLO `noncefoundry.online:3444` |
 | Pass | `x` |
 | Extra config arguments | Leave blank for all GPUs |
 
@@ -53,15 +87,24 @@ Extract the HiveOS archive on Linux and run `./noncefoundryminer/noncefoundrymin
 - NVIDIA tuning runs at startup. Use `--preview` for an offline dashboard example.
 - The miner allocates 1% of hashes per completed cycle to the developer on the selected pool. User work runs first. Pool fees are separate.
 
-## Build
+## Build from source
 
-Rust stable with Visual Studio C++ Build Tools on Windows or gcc, make and perl on Linux.
+Install Git and stable Rust. On Windows, install Visual Studio Build Tools with Desktop development with C++. On Linux, install gcc, make and perl. Clone the tagged release.
+
+~~~sh
+git clone --branch v1.0.0 --depth 1 https://github.com/ThaMohjanger/NonceFoundryMiner.git
+cd NonceFoundryMiner
+~~~
+
+Review the code and dependencies before running Cargo. When ready, test and build.
 
 ~~~sh
 cargo test --locked
 cargo build --release --locked
 ~~~
 
-Fee-free build: `cargo build --release --locked --no-default-features`. Package the Linux build with `bash hive/package.sh`.
+On Windows, run `cd target\release` and use the same commands as above. On Linux, run `./target/release/noncefoundryminer --list` from the repository root and use that executable path in your launch command.
+
+Build without the miner developer fee (pool fees still apply): `cargo build --release --locked --no-default-features`. Package the Linux build with `bash hive/package.sh`.
 
 [Apache 2.0](LICENSE)
