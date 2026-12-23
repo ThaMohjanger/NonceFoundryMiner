@@ -1,4 +1,4 @@
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use opencl3::{
     command_queue::CommandQueue,
     context::Context,
@@ -9,7 +9,7 @@ use opencl3::{
     types::CL_BLOCKING,
 };
 use sha3::{Digest, Sha3_256};
-use std::ptr::null_mut;
+use std::{ptr::null_mut, sync::OnceLock};
 pub fn devices() -> Result<Vec<Device>> {
     Ok(get_all_devices(CL_DEVICE_TYPE_GPU)?
         .into_iter()
@@ -38,16 +38,18 @@ pub fn hash(p: &[u8; 127], n: u64) -> [u8; 32] {
 }
 impl Gpu {
     pub fn select(d: &Device, portable: bool, tune: bool) -> Result<Self> {
-        let init = |portable, unroll| -> Result<Self> {
-            let mut gpu = Self::new(d, portable, unroll)?;
+        let init = |portable, unroll, flags| -> Result<Self> {
+            let mut gpu = Self::new(d, portable, unroll, flags)?;
             gpu.verify()?;
             Ok(gpu)
         };
-        let mut best = match init(portable, 24) {
+        let mut fallback = false;
+        let mut best = match init(portable, 24, "") {
             Ok(g) => g,
             Err(e) if !portable => {
                 eprintln!("Optimized kernel failed ({e}). Checking portable mode.");
-                return init(true, 24);
+                fallback = true;
+                init(true, 24, "")?
             }
             Err(e) => return Err(e),
         };
@@ -59,14 +61,33 @@ impl Gpu {
         while warm.elapsed().as_millis() < 400 {
             best.scan(0, best.batch, false)?;
         }
-        let mut speed = best.tune_groups(d)?;
-        let mut label = "LOP3 / 24";
-        for (plain, rounds, name) in [
-            (false, 12, "LOP3 / 12"),
-            (false, 6, "LOP3 / 6"),
-            (true, 24, "OpenCL / 24"),
+        let mut speed = match best.tune_groups(d) {
+            Ok(rate) => rate,
+            Err(e) if !fallback => {
+                eprintln!("NVIDIA tuning failed ({e}). Retrying portable mode.");
+                fallback = true;
+                best = init(true, 24, "")?;
+                best.tune_groups(d)?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut label = if fallback { "OpenCL / 24" } else { "LOP3 / 24" };
+        let fast = "-DNV_SHF -DNV_XOR -DSPLIT_LAST";
+        for (plain, rounds, flags, name) in [
+            (false, 23, fast, "SHF + LOP3 / 23"),
+            (false, 8, fast, "SHF + LOP3 / 8"),
+            (false, 4, fast, "SHF + LOP3 / 4"),
+            (false, 24, "-DNV_SHF", "SHF / 24"),
+            (false, 23, "-DSPLIT_LAST", "LOP3 / 23"),
+            (false, 12, "", "LOP3 / 12"),
+            (false, 6, "", "LOP3 / 6"),
+            (true, 24, "", "OpenCL / 24"),
         ] {
-            match init(plain, rounds).and_then(|mut g| Ok((g.tune_groups(d)?, g))) {
+            if fallback && plain {
+                continue;
+            }
+            println!("Testing {name}");
+            match init(plain, rounds, flags).and_then(|mut g| Ok((g.tune_groups(d)?, g))) {
                 Ok((rate, g)) if rate > speed * 1.01 => {
                     best = g;
                     speed = rate;
@@ -85,13 +106,15 @@ impl Gpu {
     fn tune_groups(&mut self, d: &Device) -> Result<f64> {
         let limit = self.kernel.get_work_group_size(d.id())?;
         let mut choice = (0., self.group);
-        for group in [256, 128, 64, 512] {
+        let baseline = self.group;
+        for group in [256, 128, 64, 512, 32] {
             if group > limit {
                 continue;
             }
             self.group = group;
             let trial = (|| -> Result<f64> {
-                self.scan(0, self.batch, true)?;
+                self.scan(0, 4096, true)?;
+                self.scan(0, self.batch, false)?;
                 let mut samples = [0.; 3];
                 for rate in &mut samples {
                     let start = std::time::Instant::now();
@@ -112,12 +135,13 @@ impl Gpu {
                 }
             }
         }
+        self.group = baseline;
         ensure!(choice.0 > 0., "No working NVIDIA group");
         self.group = choice.1;
         self.verify()?;
         Ok(choice.0)
     }
-    fn new(d: &Device, portable: bool, unroll: usize) -> Result<Self> {
+    fn new(d: &Device, portable: bool, unroll: usize, flags: &str) -> Result<Self> {
         ensure!(d.endian_little()?, "Little-endian GPU required");
         let ctx = Context::from_device(d)?;
         let queue = CommandQueue::create_default(&ctx, 0)?;
@@ -136,14 +160,15 @@ impl Gpu {
         };
         let source = include_str!("../search.cl")
             .replace("#pragma unroll 24", &format!("#pragma unroll {unroll}"));
-        let prog = Program::create_and_build_from_source(&ctx, &source, opts)
+        let opts = format!("{opts} {flags}");
+        let prog = Program::create_and_build_from_source(&ctx, &source, opts.trim())
             .map_err(|e| anyhow!("{e}"))?;
         let kernel = Kernel::create(&prog, "search")?;
-        let group = if nv && kernel.get_work_group_size(d.id())? >= 256 {
-            256
-        } else {
-            128
-        };
+        let limit = kernel.get_work_group_size(d.id())?;
+        let group = [256, 128, 64, 32, 16, 8, 4, 2, 1]
+            .into_iter()
+            .find(|&n| n <= limit && (nv || n <= 128))
+            .context("Invalid group limit")?;
         let name = match d.name()?.as_str() {
             "gfx1201" => "AMD Radeon RX 9070 series".to_string(),
             n => n.to_string(),
@@ -201,8 +226,15 @@ impl Gpu {
         let mut out = [0u32; 129];
         // In-order queue and blocking host transfers keep buffers alive through execution.
         unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut self.hit, CL_BLOCKING, 0, &[0], &[])?;
+            // Queue the counter reset ahead of the kernel without a host round trip.
+            if self
+                .queue
+                .enqueue_fill_buffer(&mut self.hit, &[0u32], 0, 4, &[])
+                .is_err()
+            {
+                self.queue
+                    .enqueue_write_buffer(&mut self.hit, CL_BLOCKING, 0, &[0], &[])?;
+            }
             ExecuteKernel::new(&self.kernel)
                 .set_arg(&self.job)
                 .set_arg(&base)
@@ -255,13 +287,24 @@ impl Gpu {
         t[0] = 0;
         t[1] = 63;
         self.load(p, t)?;
-        let expected: Vec<_> = (base..=base + 65535)
-            .filter(|&n| hash(&p, n) <= t)
-            .collect();
+        // All tuning profiles share the same fixed CPU reference vector.
+        static EXPECTED: OnceLock<Vec<u64>> = OnceLock::new();
+        let expected = EXPECTED.get_or_init(|| {
+            (base..=base + 65535)
+                .filter(|&n| hash(&p, n) <= t)
+                .collect()
+        });
         ensure!(
-            expected == self.scan(base, 65536, true)?,
+            *expected == self.scan(base, 65536, true)?,
             "Prefix or target mismatch"
         );
+        // Equal leading words must fall through to the final target word.
+        let mut exact = hash(&p, n);
+        self.load(p, exact)?;
+        ensure!(self.scan(n, 1, false)? == [n], "Exact target");
+        exact[31] -= 1;
+        self.load(p, exact)?;
+        ensure!(self.scan(n, 1, false)?.is_empty(), "Below target");
         self.load(p, [0; 32])?;
         println!(
             "PASS  Block 1  |  {} matching shares  |  65,536 CPU checks",
@@ -274,6 +317,29 @@ impl Gpu {
                 break;
             }
             self.batch *= 2;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    fn split_round_matches_cpu() -> Result<()> {
+        let devices = devices()?;
+        let d = devices.first().ok_or_else(|| anyhow!("No GPU"))?;
+        for rounds in [4, 8, 23] {
+            let mut g = Gpu::new(d, true, rounds, "-DSPLIT_LAST")?;
+            g.verify()?;
+            let p = [0x5a; 127];
+            g.load(p, [255; 32])?;
+            let base = u64::MAX - 511;
+            ensure!(
+                g.scan(base, 512, false)? == (base..=u64::MAX).collect::<Vec<_>>(),
+                "Lost shares"
+            );
         }
         Ok(())
     }

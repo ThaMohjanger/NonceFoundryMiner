@@ -87,6 +87,8 @@ struct Stats {
     diff: f64,
     chart: VecDeque<f64>,
     endpoint: String,
+    print_every: Duration,
+    last_print: Instant,
     fee_work: u64,
     donation: bool,
     bus: Option<u32>,
@@ -113,6 +115,8 @@ impl Stats {
             diff: 0.,
             chart: VecDeque::new(),
             endpoint: pool::DEFAULT.into(),
+            print_every: Duration::from_secs(10),
+            last_print: t,
             fee_work: 0,
             donation: false,
             bus: None,
@@ -169,7 +173,8 @@ impl Stats {
         }
         if self.ansi {
             dashboard::draw(self, name, waiting, state, rates);
-        } else {
+        } else if self.last_print.elapsed() >= self.print_every {
+            self.last_print = t;
             println!(
                 "{state}  {:.2} MH/s  Accepted {}  Rejected {}  Pending {}  RTT {} ms",
                 rates[0], self.good, self.bad, waiting, self.ms
@@ -189,6 +194,35 @@ async fn send(
     timeout(WAIT, w.write_all(&msg)).await??;
     Ok(())
 }
+// A pool may send its initial target and job while authorizing the worker.
+async fn handshake_reply(
+    lines: &mut (impl StreamExt<Item = Result<String, tokio_util::codec::LinesCodecError>> + Unpin),
+    id: u64,
+    deferred: &mut VecDeque<Value>,
+) -> Result<Value> {
+    timeout(WAIT, async {
+        while let Some(line) = lines.next().await {
+            let msg: Value = serde_json::from_str(&line?)?;
+            if msg["id"].as_u64() == Some(id) {
+                return Ok(msg);
+            }
+            if matches!(
+                msg["method"].as_str(),
+                Some("mining.set_target" | "mining.notify")
+            ) {
+                ensure!(
+                    deferred.len() < 32,
+                    "Too many pool messages before authorization"
+                );
+                deferred.push_back(msg);
+            }
+        }
+        bail!("Pool disconnected during handshake")
+    })
+    .await
+    .context("Pool handshake timed out")?
+}
+
 async fn session(
     g: &mut Gpu,
     worker: &str,
@@ -205,18 +239,21 @@ async fn session(
         &mut w,
         1,
         "subscribe",
-        json!(["NonceFoundryMiner/1.0", "vardiff/1"]),
+        json!([
+            concat!("NonceFoundryMiner/", env!("CARGO_PKG_VERSION")),
+            "vardiff/1"
+        ]),
     )
     .await?;
-    let sub: Value = serde_json::from_str(&timeout(WAIT, lines.next()).await?.context("closed")??)?;
+    let mut deferred = VecDeque::new();
+    let sub = handshake_reply(&mut lines, 1, &mut deferred).await?;
     let s = &sub["result"];
     ensure!(s[0] == "qtmc/1" && s[2] == 4, "invalid subscription");
     let prefix = s[1].as_str().context("prefix")?;
     ensure!(prefix.len() == 8, "prefix length");
     let base = (u32::from_str_radix(prefix, 16)? as u64) << 32;
     send(&mut w, 2, "authorize", json!([worker, "x"])).await?;
-    let auth: Value =
-        serde_json::from_str(&timeout(WAIT, lines.next()).await?.context("closed")??)?;
+    let auth = handshake_reply(&mut lines, 2, &mut deferred).await?;
     ensure!(
         auth["id"] == 2 && auth["result"] == true,
         "authorization failed: {}",
@@ -242,21 +279,34 @@ async fn session(
         stats.show(
             &g.name,
             pending.len(),
-            if ready { "Mining" } else { "Waiting" },
+            if ready {
+                "Mining"
+            } else if pending.len() >= 64 || remaining == 0 {
+                "Waiting for shares"
+            } else {
+                "Waiting for job"
+            },
         );
         ensure!(
             last_msg.elapsed().as_secs() < 30
                 && pending.values().all(|(at, _)| at.elapsed().as_secs() < 30),
             "pool timeout"
         );
-        let line = tokio::select! {
+        let message = if let Some(msg) = deferred.pop_front() {
+            Some(msg)
+        } else {
+            let line = tokio::select! {
             biased;
             line=lines.next()=>Some(line),
             _=std::future::ready(()),if ready=>None,
             _=sleep(Duration::from_millis(100)),if !ready=>continue,
+            };
+            line.map(|line| -> Result<Value> {
+                Ok(serde_json::from_str(&line.context("Pool disconnected")??)?)
+            })
+            .transpose()?
         };
-        if let Some(line) = line {
-            let msg: Value = serde_json::from_str(&line.context("pool disconnected")??)?;
+        if let Some(msg) = message {
             last_msg = Instant::now();
             let a = &msg["params"];
             match msg["method"].as_str() {
@@ -346,6 +396,7 @@ async fn main() -> Result<()> {
     let mut preview = false;
     let mut bench = 0u64;
     let mut seconds = 0;
+    let mut print_time = 10u64;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--version" | "-V" => {
@@ -360,11 +411,18 @@ async fn main() -> Result<()> {
                 args.next().as_deref() == Some("qtmc"),
                 "Supported algorithm: qtmc"
             ),
-            "--pool" => endpoint = args.next().context("pool")?,
+            "--pool" | "--url" | "-o" => endpoint = args.next().context("pool")?,
             "--address" => addr = args.next().context("address")?,
             "--worker" => worker = args.next().context("worker")?,
             "--device" => idx = args.next().context("index")?.parse()?,
             "--bench" => bench = args.next().context("duration")?.parse()?,
+            "--print-time" => {
+                print_time = args.next().context("Print interval in seconds")?.parse()?;
+                ensure!(
+                    (1..=3600).contains(&print_time),
+                    "Print interval must be 1 to 3600 seconds"
+                );
+            }
             "--seconds" => seconds = args.next().context("duration")?.parse()?,
             "--no-tune" => tune = false,
             "--portable" => portable = true,
@@ -372,7 +430,7 @@ async fn main() -> Result<()> {
             "--list" => list = true,
             "--preview" => preview = true,
             "--help" | "-h" => {
-                println!("NonceFoundry Miner v1 | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [--pool HOST:PORT] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE);
+                println!("NonceFoundry Miner | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [-o HOST:PORT] [--print-time SECONDS] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE);
                 return Ok(());
             }
             _ => bail!("Unknown option {a}"),
@@ -464,6 +522,7 @@ async fn main() -> Result<()> {
         _ => None,
     };
     stats.endpoint = pool.label();
+    stats.print_every = Duration::from_secs(print_time);
     if stats.ansi {
         print!("\x1b[2J\x1b[H");
     }
@@ -550,5 +609,36 @@ mod tests {
         assert!(valid(&format!("qtmc1{}", "a".repeat(40))));
         assert!(!valid("qtmc1"));
         assert!(!valid(&"a".repeat(45)));
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn keeps_notifications_in_order_during_handshake() {
+        let messages = [
+            r#"{"method":"mining.set_target"}"#,
+            r#"{"id":1,"result":["qtmc/1","00000000",4]}"#,
+            r#"{"method":"mining.notify"}"#,
+            r#"{"id":2,"result":true}"#,
+        ];
+        let mut lines = stream::iter(messages.map(|msg| Ok(msg.to_owned())));
+        let mut deferred = VecDeque::new();
+        assert_eq!(
+            handshake_reply(&mut lines, 1, &mut deferred).await.unwrap()["result"][0],
+            "qtmc/1"
+        );
+        assert_eq!(
+            handshake_reply(&mut lines, 2, &mut deferred).await.unwrap()["result"],
+            true
+        );
+        let methods: Vec<_> = deferred
+            .iter()
+            .map(|m| m["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(methods, ["mining.set_target", "mining.notify"]);
     }
 }

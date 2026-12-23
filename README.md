@@ -1,8 +1,8 @@
-# NonceFoundry Miner v1
+# NonceFoundry Miner v1.1
 
 **QTMC** · AMD & NVIDIA OpenCL · Windows x64 / Linux x86_64 · **1% dev fee**
 
-[Windows ZIP](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/NonceFoundryMiner-1.0.0-windows-x64.zip) · [HiveOS package](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/noncefoundryminer-1.0.0.tar.gz) · [Release and checksums](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/tag/v1.0.0)
+[Windows ZIP](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.1.0/NonceFoundryMiner-1.1.0-windows-x64.zip) · [HiveOS package](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.1.0/noncefoundryminer-1.1.0.tar.gz) · [Release and checksums](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/tag/v1.1.0)
 
 ## Windows quick start
 
@@ -10,13 +10,13 @@ You can start the miner from Command Prompt (CMD) or PowerShell. Both run the sa
 
 ### 1. Check the ZIP before extracting it
 
-Download the Windows ZIP above. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v1.0.0**.
+Download the Windows ZIP above. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v1.1.0**.
 
 ~~~bat
-certutil -hashfile NonceFoundryMiner-1.0.0-windows-x64.zip SHA256
+certutil -hashfile NonceFoundryMiner-1.1.0-windows-x64.zip SHA256
 ~~~
 
-Compare the result with the Windows ZIP entry in [SHA256SUMS.txt](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/SHA256SUMS.txt). Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
+Compare the result with the Windows ZIP entry in [SHA256SUMS.txt](https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.1.0/SHA256SUMS.txt). Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
 
 ### 2. Choose a GPU
 
@@ -60,7 +60,7 @@ Optional checks before mining
 3. Paste this direct link into **Installation URL**.
 
 ~~~text
-https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.0.0/noncefoundryminer-1.0.0.tar.gz
+https://github.com/ThaMohjanger/NonceFoundryMiner/releases/download/v1.1.0/noncefoundryminer-1.1.0.tar.gz
 ~~~
 
 | Field | Value |
@@ -84,15 +84,19 @@ Extract the HiveOS archive on Linux and run `./noncefoundryminer/noncefoundrymin
 
 - No platforms or devices: check the vendor OpenCL driver and the OpenCL ICD loader.
 - No accepted shares: check your wallet, pool and worker. Use a qtmc/1 pool with a 32-bit prefix, mining.set_target and mining.notify. TLS is the default. Use stratum+tcp://host:port only for unencrypted connections.
-- NVIDIA tuning runs at startup. Use `--preview` for an offline dashboard example.
+- NVIDIA tuning compares kernels and work groups at startup. Compare `--bench 30 --no-tune` with `--bench 30` on the same GPU. Use `--preview` for an offline dashboard example.
 - The miner allocates 1% of hashes per completed cycle to the developer on the selected pool. User work runs first. Pool fees are separate.
+
+## Console
+
+Use `-o HOST:PORT` to select a pool. Set `NO_COLOR=1` for line-based output. Use `--print-time SECONDS` to change the hash rate log interval from its default of 10 seconds.
 
 ## Build from source
 
 Install Git and stable Rust. On Windows, install Visual Studio Build Tools with Desktop development with C++. On Linux, install gcc, make and perl. Clone the tagged release.
 
 ~~~sh
-git clone --branch v1.0.0 --depth 1 https://github.com/ThaMohjanger/NonceFoundryMiner.git
+git clone --branch v1.1.0 --depth 1 https://github.com/ThaMohjanger/NonceFoundryMiner.git
 cd NonceFoundryMiner
 ~~~
 

@@ -107,22 +107,25 @@ pub fn frame(
         "--".into()
     };
     let rule = "─".repeat(w);
-    let title = format!("  NonceFoundry Miner v{}   /   QTMC", env!("CARGO_PKG_VERSION"));
+    let title = format!(
+        "  NonceFoundry Miner v{}   /   QTMC",
+        env!("CARGO_PKG_VERSION")
+    );
     line(
         "1;30;106",
         format!("{title:<len$}UP {uptime}  ", len = w.saturating_sub(13)),
     );
     line(
         if state == "Mining" { GREEN } else { GOLD },
-        format!("  ● {state:<12}  {}   {}", s.endpoint, s.worker),
+        format!("  {state}   {}", s.endpoint),
     );
     line(
         if s.donation { GOLD } else { DIM },
         format!(
-            "  Dev fee {}   {}   Dev work {:.2} GH",
+            "  {}   |   Fee {}{}",
+            s.worker,
             super::pool::FEE,
-            if s.donation { "DEV" } else { "USER" },
-            s.fee_work as f64 / 1e9
+            if s.donation { " (active)" } else { "" },
         ),
     );
     line(DIM, rule.clone());
@@ -187,13 +190,7 @@ pub fn frame(
             s.diff / 1e9
         ),
     );
-    line(
-        WHITE,
-        format!(
-            "  Pool estimate (session) {est:.2} MH/s   Total {:.2} GH",
-            s.work as f64 / 1e9
-        ),
-    );
+    line(WHITE, format!("  Pool estimate (session) {est:.2} MH/s"));
     line(DIM, rule);
     line(CYAN, "  TIME       SESSION LOG".into());
     let limit = h.saturating_sub(rows.len() + 1).min(10);
@@ -235,6 +232,8 @@ mod tests {
         for width in [48, 80, 110] {
             let frame = frame(&s, "Example", 0, "Mining", [1., 2., 3.], width, 20);
             assert!(frame.contains("Accepted 0"));
+            assert!(frame.contains("Pool estimate (session)"));
+            assert!(!frame.contains("Total "));
             assert!(frame.contains("Ctrl+C"));
             assert!(frame.lines().count() <= 20);
         }
