@@ -1,6 +1,7 @@
 mod dashboard;
 mod gpu;
 mod pool;
+mod ranges;
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
 use gpu::Gpu;
@@ -89,13 +90,20 @@ struct Stats {
     endpoint: String,
     print_every: Duration,
     last_print: Instant,
-    fee_work: u64,
+    fee_recipient: Option<&'static str>,
     donation: bool,
     bus: Option<u32>,
     sensors: dashboard::Sensors,
 }
 impl Stats {
-    fn new(name: &str, worker: &str, idx: usize) -> Self {
+    fn new(
+        name: &str,
+        worker: &str,
+        idx: usize,
+        pool: &pool::Pool,
+        coin: &pool::Coin,
+        address: &str,
+    ) -> Self {
         let t = Instant::now();
         Self {
             start: t,
@@ -114,13 +122,20 @@ impl Stats {
             idx,
             diff: 0.,
             chart: VecDeque::new(),
-            endpoint: pool::DEFAULT.into(),
+            endpoint: pool.label(),
             print_every: Duration::from_secs(10),
             last_print: t,
-            fee_work: 0,
+            fee_recipient: pool.fee_recipient(coin, address),
             donation: false,
             bus: None,
             sensors: dashboard::sensors(name),
+        }
+    }
+    fn fee_label(&self) -> &'static str {
+        if self.fee_recipient.is_some() {
+            "1%"
+        } else {
+            "0%"
         }
     }
     fn event(&mut self, s: &str) {
@@ -188,14 +203,40 @@ async fn send(
     method: &str,
     params: Value,
 ) -> Result<()> {
-    let mut msg =
-        serde_json::to_vec(&json!({"id":id,"method":format!("mining.{method}"),"params":params}))?;
+    write_message(
+        w,
+        json!({"id":id,"method":format!("mining.{method}"),"params":params}),
+    )
+    .await
+}
+
+const AGENT: &str = concat!("NonceFoundryMiner/", env!("CARGO_PKG_VERSION"));
+
+async fn subscribe(w: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    write_message(w, json!({"id":1,"method":"mining.subscribe","params":[AGENT,"vardiff/1"],"extensions":[ranges::EXT]})).await
+}
+
+async fn answer_version(w: &mut (impl AsyncWrite + Unpin), msg: &Value) -> Result<bool> {
+    if msg["method"] != "client.get_version" {
+        return Ok(false);
+    }
+    // Server requests use a separate ID space from outgoing share submissions.
+    let id = &msg["id"];
+    if id.is_number() || id.is_string() {
+        write_message(w, json!({"id":id,"result":AGENT,"error":null})).await?;
+    }
+    Ok(true)
+}
+
+async fn write_message(w: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {
+    let mut msg = serde_json::to_vec(&value)?;
     msg.push(b'\n');
     timeout(WAIT, w.write_all(&msg)).await??;
     Ok(())
 }
 // A pool may send its initial target and job while authorizing the worker.
 async fn handshake_reply(
+    w: &mut (impl AsyncWrite + Unpin),
     lines: &mut (impl StreamExt<Item = Result<String, tokio_util::codec::LinesCodecError>> + Unpin),
     id: u64,
     deferred: &mut VecDeque<Value>,
@@ -203,7 +244,10 @@ async fn handshake_reply(
     timeout(WAIT, async {
         while let Some(line) = lines.next().await {
             let msg: Value = serde_json::from_str(&line?)?;
-            if msg["id"].as_u64() == Some(id) {
+            if answer_version(w, &msg).await? {
+                continue;
+            }
+            if msg["method"].is_null() && msg["id"].as_u64() == Some(id) {
                 return Ok(msg);
             }
             if matches!(
@@ -235,25 +279,20 @@ async fn session(
     let stream = pool.connect().await?;
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = FramedRead::new(r, LinesCodec::new_with_max_length(16384));
-    send(
-        &mut w,
-        1,
-        "subscribe",
-        json!([
-            concat!("NonceFoundryMiner/", env!("CARGO_PKG_VERSION")),
-            "vardiff/1"
-        ]),
-    )
-    .await?;
+    subscribe(&mut w).await?;
     let mut deferred = VecDeque::new();
-    let sub = handshake_reply(&mut lines, 1, &mut deferred).await?;
+    let sub = handshake_reply(&mut w, &mut lines, 1, &mut deferred).await?;
     let s = &sub["result"];
     ensure!(s[0] == "qtmc/1" && s[2] == 4, "invalid subscription");
-    let prefix = s[1].as_str().context("prefix")?;
-    ensure!(prefix.len() == 8, "prefix length");
-    let base = (u32::from_str_radix(prefix, 16)? as u64) << 32;
+    if stats.donation {
+        ensure!(s[3] == "PPLNS", "Developer endpoint did not confirm PPLNS");
+    }
+    let mut ranges = ranges::Ranges::new(&sub)?;
+    if ranges.enabled() {
+        stats.event("Nonce prefetch enabled");
+    }
     send(&mut w, 2, "authorize", json!([worker, "x"])).await?;
-    let auth = handshake_reply(&mut lines, 2, &mut deferred).await?;
+    let auth = handshake_reply(&mut w, &mut lines, 2, &mut deferred).await?;
     ensure!(
         auth["id"] == 2 && auth["result"] == true,
         "authorization failed: {}",
@@ -265,7 +304,7 @@ async fn session(
     ));
     let mut target = None;
     let mut job = Value::Null;
-    let mut offset = RANGE;
+
     let mut weight = 0f64;
     let mut pending = HashMap::<u64, (Instant, f64)>::new();
     let mut seq = 2u64;
@@ -275,7 +314,10 @@ async fn session(
         if remaining == 0 && pending.is_empty() {
             break;
         }
-        let ready = remaining > 0 && offset < RANGE && pending.len() < 64;
+        if let Some(params) = ranges.prepare(remaining, &mut seq)? {
+            send(&mut w, seq, "next_range", params).await?;
+        }
+        let ready = remaining > 0 && ranges.offset < RANGE && pending.len() < 64;
         stats.show(
             &g.name,
             pending.len(),
@@ -288,7 +330,7 @@ async fn session(
             },
         );
         ensure!(
-            last_msg.elapsed().as_secs() < 30
+            last_msg.elapsed().as_secs() < if ranges.enabled() { 60 } else { 30 }
                 && pending.values().all(|(at, _)| at.elapsed().as_secs() < 30),
             "pool timeout"
         );
@@ -307,7 +349,16 @@ async fn session(
             .transpose()?
         };
         if let Some(msg) = message {
+            if answer_version(&mut w, &msg).await? {
+                continue;
+            }
             last_msg = Instant::now();
+            if ranges.receive(&msg)? {
+                if !ranges.enabled() {
+                    stats.event("Nonce prefetch unavailable");
+                }
+                continue;
+            }
             let a = &msg["params"];
             match msg["method"].as_str() {
                 Some("mining.set_target") => {
@@ -323,7 +374,7 @@ async fn session(
                     let p = header(a)?;
                     g.load(p, t)?;
                     weight = 2f64.powi(256) / (t.iter().fold(0., |v, b| v * 256. + *b as f64) + 1.);
-                    offset = 0;
+                    ranges.reset(&a[0]);
                     job = a.clone();
                     stats.jobs += 1;
                     stats.diff = weight;
@@ -359,19 +410,16 @@ async fn session(
             }
         } else {
             let size = g.batch.min(remaining.min(RANGE) as usize);
-            let hits = g.scan(base + offset, size, false)?;
-            offset += size as u64;
+            let hits = g.scan(ranges.base + ranges.offset, size, false)?;
+            ranges.offset += size as u64;
             stats.work += size as u64;
-            if stats.donation {
-                stats.fee_work += size as u64;
-            }
             for n in hits {
                 seq += 1;
                 send(
                     &mut w,
                     seq,
                     "submit",
-                    json!([worker, job[0], format!("{:08x}", n as u32)]),
+                    json!([worker, ranges.submit_id, format!("{:08x}", n as u32)]),
                 )
                 .await?;
                 pending.insert(seq, (Instant::now(), weight));
@@ -384,7 +432,8 @@ async fn session(
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let mut endpoint = pool::DEFAULT.to_owned();
+    let coin = &pool::QTMC;
+    let mut endpoint = coin.default_pool.to_owned();
     let mut args = std::env::args().skip(1);
     let mut addr = String::new();
     let mut worker = "gpu".to_owned();
@@ -403,12 +452,12 @@ async fn main() -> Result<()> {
                 println!(
                     "NonceFoundry Miner v{} | qtmc | dev fee {}",
                     env!("CARGO_PKG_VERSION"),
-                    pool::FEE
+                    pool::FEE_POLICY
                 );
                 return Ok(());
             }
             "--algo" | "-a" => ensure!(
-                args.next().as_deref() == Some("qtmc"),
+                args.next().as_deref() == Some(coin.symbol),
                 "Supported algorithm: qtmc"
             ),
             "--pool" | "--url" | "-o" => endpoint = args.next().context("pool")?,
@@ -430,7 +479,7 @@ async fn main() -> Result<()> {
             "--list" => list = true,
             "--preview" => preview = true,
             "--help" | "-h" => {
-                println!("NonceFoundry Miner | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [-o HOST:PORT] [--print-time SECONDS] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE);
+                println!("NonceFoundry Miner | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [-o HOST:PORT] [--print-time SECONDS] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE_POLICY);
                 return Ok(());
             }
             _ => bail!("Unknown option {a}"),
@@ -438,8 +487,7 @@ async fn main() -> Result<()> {
     }
     let pool = pool::Pool::parse(&endpoint)?;
     if preview {
-        let mut stats = Stats::new("Preview", "rig01", 0);
-        stats.endpoint = pool.label();
+        let mut stats = Stats::new("Preview", "rig01", 0, &pool, coin, &addr);
         stats.start = Instant::now() - Duration::from_secs(60);
         stats.work = 12_600_000_000;
         stats.good = 5;
@@ -511,17 +559,19 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let collect = pool::ENABLED && addr != pool::DONATION;
+    let fee_pool = pool::Pool::parse(coin.default_pool)?;
     let mut cycle = pool::Cycle::default();
-    let dev = format!("{}.dev", pool::DONATION);
-    println!("Pool {} | Dev fee {}", pool.label(), pool::FEE);
-    let mut stats = Stats::new(&g.name, &worker, idx);
+    let mut stats = Stats::new(&g.name, &worker, idx, &pool, coin, &addr);
+    let dev = stats.fee_recipient.map(|address| format!("{address}.dev"));
+    println!("Pool {} | Dev fee {}", stats.endpoint, stats.fee_label());
+    if dev.is_some() {
+        println!("Developer work: {} (PPLNS)", fee_pool.label());
+    }
     stats.bus = match device.vendor_id()? {
         0x10de => device.pci_bus_id_nv().ok(),
         0x1002 => device.pci_bus_id_amd().ok(),
         _ => None,
     };
-    stats.endpoint = pool.label();
     stats.print_every = Duration::from_secs(print_time);
     if stats.ansi {
         print!("\x1b[2J\x1b[H");
@@ -537,30 +587,32 @@ async fn main() -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
         let before = stats.work;
         stats.donation = cycle.donation;
-        let (account, budget) = if collect {
+        let endpoint = cycle.endpoint(&pool, &fee_pool);
+        stats.endpoint = endpoint.label();
+        let (account, budget) = if let Some(dev) = &dev {
             (
-                if cycle.donation { &dev } else { &user },
+                if cycle.donation { dev } else { &user },
                 cycle.limit() - cycle.done,
             )
         } else {
             (&user, u64::MAX)
         };
         stats.event(if cycle.donation {
-            "Dev fee 1% / connecting"
+            "Dev fee 1% / NonceFoundry PPLNS / connecting"
         } else {
             "User / connecting"
         });
         let result = if cycle.donation {
             timeout(
                 Duration::from_secs(180),
-                session(&mut g, account, &mut stats, &stop, &pool, budget),
+                session(&mut g, account, &mut stats, &stop, endpoint, budget),
             )
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("fee timeout")))
         } else {
-            session(&mut g, account, &mut stats, &stop, &pool, budget).await
+            session(&mut g, account, &mut stats, &stop, endpoint, budget).await
         };
-        if collect {
+        if dev.is_some() {
             cycle.advance(stats.work - before, result.is_err());
         }
         if let Err(e) = result {
@@ -618,8 +670,74 @@ mod handshake_tests {
     use futures_util::stream;
 
     #[tokio::test]
+    #[ignore = "requires an OpenCL GPU"]
+    async fn dev_session_refuses_unconfirmed_pplns_before_authorize() -> Result<()> {
+        let devices = gpu::devices()?;
+        let mut gpu = Gpu::select(devices.first().context("No GPU")?, false, false)?;
+        for mode in [json!("SOLO"), Value::Null] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = pool::Pool::parse(&format!("stratum+tcp://{}", listener.local_addr()?))?;
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (r, mut w) = socket.split();
+                let mut lines = FramedRead::new(r, LinesCodec::new());
+                let sub: Value =
+                    serde_json::from_str(&lines.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(sub["method"], "mining.subscribe");
+                write_message(
+                    &mut w,
+                    json!({"id":1,"result":["qtmc/1","00000000",4,mode]}),
+                )
+                .await
+                .unwrap();
+                assert!(lines.next().await.is_none());
+            });
+            let mut stats = Stats::new("Test", "rig", 0, &endpoint, &pool::QTMC, "user");
+            stats.donation = true;
+            let stop = AtomicBool::new(false);
+            let result = timeout(
+                WAIT,
+                session(&mut gpu, "dev", &mut stats, &stop, &endpoint, pool::UNIT),
+            )
+            .await?;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("did not confirm PPLNS"));
+            assert_eq!(stats.work, 0);
+            timeout(WAIT, server).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identifies_miner_on_subscribe_and_version_request() -> Result<()> {
+        let mut w = Vec::new();
+        subscribe(&mut w).await?;
+        assert!(answer_version(&mut w, &json!({"method":"client.get_version","id":"v1"})).await?);
+        assert!(answer_version(&mut w, &json!({"method":"client.get_version","id":null})).await?);
+        assert!(!answer_version(&mut w, &json!({"id":3,"result":true})).await?);
+        let agent = format!("NonceFoundryMiner/{}", env!("CARGO_PKG_VERSION"));
+        let lines = String::from_utf8(w)?;
+        let messages: Vec<Value> = lines
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            messages,
+            vec![
+                json!({"id":1,"method":"mining.subscribe","params":[agent,"vardiff/1"],"extensions":[ranges::EXT]}),
+                json!({"id":"v1","result":agent,"error":null}),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn keeps_notifications_in_order_during_handshake() {
+        let mut w = Vec::new();
         let messages = [
+            r#"{"id":1,"method":"client.get_version","params":[]}"#,
             r#"{"method":"mining.set_target"}"#,
             r#"{"id":1,"result":["qtmc/1","00000000",4]}"#,
             r#"{"method":"mining.notify"}"#,
@@ -628,12 +746,20 @@ mod handshake_tests {
         let mut lines = stream::iter(messages.map(|msg| Ok(msg.to_owned())));
         let mut deferred = VecDeque::new();
         assert_eq!(
-            handshake_reply(&mut lines, 1, &mut deferred).await.unwrap()["result"][0],
+            handshake_reply(&mut w, &mut lines, 1, &mut deferred)
+                .await
+                .unwrap()["result"][0],
             "qtmc/1"
         );
         assert_eq!(
-            handshake_reply(&mut lines, 2, &mut deferred).await.unwrap()["result"],
+            handshake_reply(&mut w, &mut lines, 2, &mut deferred)
+                .await
+                .unwrap()["result"],
             true
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&w).unwrap(),
+            json!({"id":1,"result":AGENT,"error":null})
         );
         let methods: Vec<_> = deferred
             .iter()

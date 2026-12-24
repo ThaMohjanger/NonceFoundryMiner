@@ -122,9 +122,9 @@ pub fn frame(
     line(
         if s.donation { GOLD } else { DIM },
         format!(
-            "  {}   |   Fee {}{}",
+            "  {}   |   Dev fee {}{}",
             s.worker,
-            super::pool::FEE,
+            s.fee_label(),
             if s.donation { " (active)" } else { "" },
         ),
     );
@@ -228,9 +228,12 @@ mod tests {
     use super::*;
     #[test]
     fn layout_adapts_to_console_size() {
-        let s = crate::Stats::new("Example", "rig", 0);
+        let coin = &crate::pool::QTMC;
+        let pool = crate::pool::Pool::parse(coin.default_pool).unwrap();
+        let s = crate::Stats::new("Example", "rig", 0, &pool, coin, "user");
         for width in [48, 80, 110] {
             let frame = frame(&s, "Example", 0, "Mining", [1., 2., 3.], width, 20);
+            assert!(frame.contains("Dev fee 0%"));
             assert!(frame.contains("Accepted 0"));
             assert!(frame.contains("Pool estimate (session)"));
             assert!(!frame.contains("Total "));
