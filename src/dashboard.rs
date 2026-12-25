@@ -99,8 +99,9 @@ pub fn frame(
     };
     let uptime = clock(s.start.elapsed().as_secs());
     let elapsed = s.start.elapsed().as_secs_f64().max(0.001);
-    let avg = s.work as f64 / elapsed / 1e6;
-    let est = s.credited / elapsed / 1e6;
+    let (scale, unit) = s.unit;
+    let avg = s.work as f64 / elapsed / scale;
+    let est = s.credited / elapsed / scale;
     let pct = if s.good + s.bad > 0 {
         format!("{:.1}%", 100. * s.good as f64 / (s.good + s.bad) as f64)
     } else {
@@ -108,8 +109,9 @@ pub fn frame(
     };
     let rule = "─".repeat(w);
     let title = format!(
-        "  NonceFoundry Miner v{}   /   QTMC",
-        env!("CARGO_PKG_VERSION")
+        "  NonceFoundry Miner v{}   /   {}",
+        env!("CARGO_PKG_VERSION"),
+        s.coin
     );
     line(
         "1;30;106",
@@ -134,7 +136,7 @@ pub fn frame(
             CYAN,
             format!(
                 "  {:<4}{:<25}{:>10}{:>10}{:>10}{:>11}",
-                "GPU", "DEVICE", "10s", "60s", "3m", "AVG MH/s"
+                s.kind, "DEVICE", "10s", "60s", "3m", format!("AVG {unit}")
             ),
         );
         line(
@@ -150,8 +152,8 @@ pub fn frame(
             ),
         );
     } else {
-        line(WHITE, format!("  GPU {}  {name}", s.idx));
-        line(CYAN, format!("  {:.2} MH/s    Avg {avg:.2} MH/s", rates[0]));
+        line(WHITE, format!("  {} {}  {name}", s.kind, s.idx));
+        line(CYAN, format!("  {:.2} {unit}    Avg {avg:.2} {unit}", rates[0]));
     }
     if let Some((_, ref text)) = s
         .sensors
@@ -171,7 +173,7 @@ pub fn frame(
             ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][((x / peak * 7.).round() as usize).min(7)]
         })
         .collect();
-    line(GREEN, format!("  {:.2} MH/s   {graph}", rates[0]));
+    line(GREEN, format!("  {:.2} {unit}   {graph}", rates[0]));
     line(DIM, rule.clone());
     line(
         if s.bad > 0 { GOLD } else { GREEN },
@@ -183,14 +185,11 @@ pub fn frame(
     line(
         WHITE,
         format!(
-            "  Block {}   Jobs {}   RTT {} ms   Share diff {:.2}G",
-            s.block,
-            s.jobs,
-            s.ms,
-            s.diff / 1e9
+            "  Block {}   Jobs {}   RTT {} ms   Share diff {}",
+            s.block, s.jobs, s.ms, s.diff_text
         ),
     );
-    line(WHITE, format!("  Pool estimate (session) {est:.2} MH/s"));
+    line(WHITE, format!("  Pool estimate (session) {est:.2} {unit}"));
     line(DIM, rule);
     line(CYAN, "  TIME       SESSION LOG".into());
     let limit = h.saturating_sub(rows.len() + 1).min(10);

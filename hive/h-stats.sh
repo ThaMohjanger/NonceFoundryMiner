@@ -26,10 +26,12 @@ qtmc_stats() {
       def sensor($key): [.[] | .bus as $bus |
         (if $bus==null then null else (($sys.bus_numbers // []) | index($bus)) end) as $pos |
         if $pos==null then null else $sys[$key][$pos] end];
-      {hs:map(.mhs),hs_units:"mhs",temp:sensor("temp"),fan:sensor("fan"),
-       uptime:(map(.up)|min),ver:"1.2.0",algo:"qtmc",ar:[(map(.good)|add),(map(.bad)|add)]}
-       + (if all(.[]; .bus!=null) then {bus_numbers:map(.bus)} else {} end)
+      (.[0].kind=="CPU") as $cpu |
+      {hs:(if $cpu then map((.hps//0)/1000) else map(.mhs) end),hs_units:(if $cpu then "khs" else "mhs" end),
+       temp:(if $cpu then [] else sensor("temp") end),fan:(if $cpu then [] else sensor("fan") end),
+       uptime:(map(.up)|min),ver:"1.3.0",algo:(.[0].algo//"qtmc"),ar:[(map(.good)|add),(map(.bad)|add)]}
+       + (if ($cpu|not) and all(.[]; .bus!=null) then {bus_numbers:map(.bus)} else {} end)
     ' "${files[@]}") || { stats=null; return 0; }
-    khs=$(jq -r '.hs|add*1000' <<< "$stats")
+    khs=$(jq -r 'if .hs_units=="khs" then .hs|add else .hs|add*1000 end' <<< "$stats")
 }
 qtmc_stats

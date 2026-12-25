@@ -1,3 +1,4 @@
+mod cpu;
 mod dashboard;
 mod gpu;
 mod pool;
@@ -94,6 +95,10 @@ struct Stats {
     donation: bool,
     bus: Option<u32>,
     sensors: dashboard::Sensors,
+    coin: &'static str,
+    kind: &'static str,
+    unit: (f64, &'static str),
+    diff_text: String,
 }
 impl Stats {
     fn new(
@@ -129,6 +134,10 @@ impl Stats {
             donation: false,
             bus: None,
             sensors: dashboard::sensors(name),
+            coin: coin.name,
+            kind: if coin.cpu() { "CPU" } else { "GPU" },
+            unit: if coin.cpu() { (1e3, "kH/s") } else { (1e6, "MH/s") },
+            diff_text: "--".into(),
         }
     }
     fn fee_label(&self) -> &'static str {
@@ -168,14 +177,15 @@ impl Stats {
                     ((t.duration_since(*i).as_secs_f64() - span).abs() * 1000.) as u64
                 })
                 .unwrap();
-            (self.work - *n) as f64 / t.duration_since(*at).as_secs_f64().max(0.001) / 1e9
+            (self.work - *n) as f64 / t.duration_since(*at).as_secs_f64().max(0.001)
         };
-        let rates = [rate(10.) * 1000., rate(60.) * 1000., rate(180.) * 1000.];
+        let hps = [rate(10.), rate(60.), rate(180.)];
+        let rates = hps.map(|r| r / self.unit.0);
         #[cfg(target_os = "linux")]
         if let Some(dir) = std::env::var_os("QTMC_STATS_DIR") {
             let path = std::path::PathBuf::from(dir).join(format!("gpu-{}.json", self.idx));
             let tmp = path.with_extension("tmp");
-            let data = json!({"idx":self.idx,"bus":self.bus,"mhs":rates[0],"up":self.start.elapsed().as_secs(),"good":self.good,"bad":self.bad});
+            let data = json!({"idx":self.idx,"bus":self.bus,"mhs":hps[0]/1e6,"hps":hps[0],"kind":self.kind,"algo":self.coin.to_ascii_lowercase(),"up":self.start.elapsed().as_secs(),"good":self.good,"bad":self.bad});
             if let Err(e) =
                 std::fs::write(&tmp, data.to_string()).and_then(|_| std::fs::rename(tmp, path))
             {
@@ -191,8 +201,8 @@ impl Stats {
         } else if self.last_print.elapsed() >= self.print_every {
             self.last_print = t;
             println!(
-                "{state}  {:.2} MH/s  Accepted {}  Rejected {}  Pending {}  RTT {} ms",
-                rates[0], self.good, self.bad, waiting, self.ms
+                "{state}  {:.2} {}  Accepted {}  Rejected {}  Pending {}  RTT {} ms",
+                rates[0], self.unit.1, self.good, self.bad, waiting, self.ms
             );
         }
     }
@@ -252,7 +262,7 @@ async fn handshake_reply(
             }
             if matches!(
                 msg["method"].as_str(),
-                Some("mining.set_target" | "mining.notify")
+                Some("mining.set_target" | "mining.set_difficulty" | "mining.notify")
             ) {
                 ensure!(
                     deferred.len() < 32,
@@ -378,6 +388,7 @@ async fn session(
                     job = a.clone();
                     stats.jobs += 1;
                     stats.diff = weight;
+                    stats.diff_text = format!("{:.2}G", weight / 1e9);
                     let height = a[2].as_u64().unwrap();
                     if stats.block != height {
                         stats.event(&format!(
@@ -430,14 +441,180 @@ async fn session(
     Ok(())
 }
 
+/// Stratum V1 session for Yespower coins on CPU threads.
+async fn cpu_session(
+    m: &cpu::Miner,
+    worker: &str,
+    stats: &mut Stats,
+    stop: &AtomicBool,
+    pool: &pool::Pool,
+    budget: u64,
+    generation: &mut u64,
+) -> Result<()> {
+    let start = stats.work;
+    let mut counted = m.hashes.load(Ordering::Relaxed);
+    // Threads idle until this session publishes work. Clear it again on every exit path.
+    struct Idle<'a>(&'a cpu::Miner);
+    impl Drop for Idle<'_> {
+        fn drop(&mut self) {
+            self.0.set(None)
+        }
+    }
+    let _idle = Idle(m);
+    while m.shares.try_recv().is_ok() {}
+    let stream = pool.connect().await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let mut lines = FramedRead::new(r, LinesCodec::new_with_max_length(65536));
+    write_message(&mut w, json!({"id":1,"method":"mining.subscribe","params":[AGENT]})).await?;
+    let mut deferred = VecDeque::new();
+    let sub = handshake_reply(&mut w, &mut lines, 1, &mut deferred).await?;
+    let s = &sub["result"];
+    let extranonce1 = hex::decode(s[1].as_str().context("missing extranonce1")?)?;
+    let size = s[2].as_u64().context("missing extranonce2 size")? as usize;
+    ensure!(
+        extranonce1.len() <= 16 && (1..=8).contains(&size),
+        "invalid subscription"
+    );
+    send(&mut w, 2, "authorize", json!([worker, "x"])).await?;
+    let auth = handshake_reply(&mut w, &mut lines, 2, &mut deferred).await?;
+    ensure!(
+        auth["result"] == true,
+        "authorization failed: {}",
+        clean(&auth["error"].to_string())
+    );
+    stats.event(&format!("Authorized / {}", clean(&pool.label())));
+    let mut difficulty: Option<f64> = None;
+    let mut job: Option<cpu::Job> = None;
+    let mut pending = HashMap::<u64, (Instant, f64)>::new();
+    let mut seq = 2u64;
+    let mut last_msg = Instant::now();
+    let mut weight = 0f64;
+    let publish = |job: &cpu::Job, d: f64, generation: &mut u64| -> Result<f64> {
+        let target = cpu::target(d)?;
+        *generation += 1;
+        m.set(Some(Arc::new(cpu::Work {
+            generation: *generation,
+            job: job.clone(),
+            extranonce1: extranonce1.clone(),
+            extranonce2_size: size,
+            target,
+        })));
+        Ok(2f64.powi(256) / (target.iter().rev().fold(0., |v, b| v * 256. + *b as f64) + 1.))
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let now = m.hashes.load(Ordering::Relaxed);
+        stats.work += now - counted;
+        counted = now;
+        let used = stats.work - start;
+        if used >= budget {
+            m.set(None);
+            if pending.is_empty() {
+                break;
+            }
+        }
+        while let Ok(share) = m.shares.try_recv() {
+            if share.generation != *generation || used >= budget {
+                continue;
+            }
+            seq += 1;
+            send(
+                &mut w,
+                seq,
+                "submit",
+                json!([worker, share.job, share.extranonce2, share.ntime, format!("{:08x}", share.nonce)]),
+            )
+            .await?;
+            pending.insert(seq, (Instant::now(), weight));
+        }
+        let mining = job.is_some() && difficulty.is_some() && used < budget;
+        stats.show(
+            "CPU",
+            pending.len(),
+            if mining { "Mining" } else if used >= budget { "Waiting for shares" } else { "Waiting for job" },
+        );
+        ensure!(
+            last_msg.elapsed().as_secs() < 120 && pending.values().all(|(at, _)| at.elapsed().as_secs() < 30),
+            "pool timeout"
+        );
+        let message = if let Some(msg) = deferred.pop_front() {
+            Some(msg)
+        } else {
+            tokio::select! {
+                line = lines.next() => Some(serde_json::from_str::<Value>(&line.context("Pool disconnected")??)?),
+                _ = sleep(Duration::from_millis(100)) => None,
+            }
+        };
+        let Some(msg) = message else { continue };
+        if answer_version(&mut w, &msg).await? {
+            continue;
+        }
+        last_msg = Instant::now();
+        let a = &msg["params"];
+        match msg["method"].as_str() {
+            Some("mining.set_difficulty") => {
+                let d = a[0].as_f64().context("difficulty")?;
+                cpu::target(d)?;
+                difficulty = Some(d);
+                stats.diff_text = format!("{d:.4}");
+                if let Some(j) = &job {
+                    weight = publish(j, d, generation)?;
+                }
+            }
+            Some("mining.notify") => {
+                let j = cpu::Job::parse(a)?;
+                let height = j.height.unwrap_or(0);
+                if stats.block != height || job.is_none() {
+                    stats.event(&format!("NEW JOB    block {height}   diff {}", stats.diff_text));
+                }
+                stats.block = height;
+                stats.jobs += 1;
+                if let Some(d) = difficulty {
+                    weight = publish(&j, d, generation)?;
+                }
+                job = Some(j);
+            }
+            _ => {
+                if let Some((at, value)) = msg["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                    stats.ms = at.elapsed().as_millis();
+                    if stats.donation {
+                        stats.event(if msg["result"] == true { "DEV ACCEPT" } else { "DEV REJECT" });
+                    } else if msg["result"] == true {
+                        stats.good += 1;
+                        stats.credited += value;
+                        stats.event(&format!("ACCEPT #{}   {} ms", stats.good, stats.ms))
+                    } else {
+                        stats.bad += 1;
+                        stats.event(&format!("REJECT {}", msg["error"]))
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Engine {
+    Gpu(Gpu),
+    Cpu(cpu::Miner, u64),
+}
+
+fn coin_by_name(name: &str) -> Option<pool::Coin> {
+    pool::COINS
+        .iter()
+        .find(|c| c.symbol.eq_ignore_ascii_case(name))
+        .map(|c| **c)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let coin = &pool::QTMC;
-    let mut endpoint = coin.default_pool.to_owned();
+    let mut algo = "qtmc".to_owned();
+    let mut endpoint = None;
     let mut args = std::env::args().skip(1);
     let mut addr = String::new();
-    let mut worker = "gpu".to_owned();
+    let mut worker = None;
     let mut idx = 0usize;
+    let mut threads = None;
+    let (mut n, mut r, mut key) = (None, None, None::<String>);
     let mut test = false;
     let mut list = false;
     let mut tune = true;
@@ -450,20 +627,21 @@ async fn main() -> Result<()> {
         match a.as_str() {
             "--version" | "-V" => {
                 println!(
-                    "NonceFoundry Miner v{} | qtmc | dev fee {}",
+                    "NonceFoundry Miner v{} | qtmc (GPU), varv, bi3, yespower (CPU) | dev fee {}",
                     env!("CARGO_PKG_VERSION"),
                     pool::FEE_POLICY
                 );
                 return Ok(());
             }
-            "--algo" | "-a" => ensure!(
-                args.next().as_deref() == Some(coin.symbol),
-                "Supported algorithm: qtmc"
-            ),
-            "--pool" | "--url" | "-o" => endpoint = args.next().context("pool")?,
+            "--algo" | "-a" => algo = args.next().context("algorithm")?.to_ascii_lowercase(),
+            "--pool" | "--url" | "-o" => endpoint = Some(args.next().context("pool")?),
             "--address" => addr = args.next().context("address")?,
-            "--worker" => worker = args.next().context("worker")?,
+            "--worker" => worker = Some(args.next().context("worker")?),
             "--device" => idx = args.next().context("index")?.parse()?,
+            "--threads" | "-t" => threads = Some(args.next().context("threads")?.parse()?),
+            "--param-n" | "-N" => n = Some(args.next().context("N")?.parse()?),
+            "--param-r" | "-R" => r = Some(args.next().context("r")?.parse()?),
+            "--param-key" | "-K" => key = Some(args.next().context("key")?),
             "--bench" => bench = args.next().context("duration")?.parse()?,
             "--print-time" => {
                 print_time = args.next().context("Print interval in seconds")?.parse()?;
@@ -479,99 +657,158 @@ async fn main() -> Result<()> {
             "--list" => list = true,
             "--preview" => preview = true,
             "--help" | "-h" => {
-                println!("NonceFoundry Miner | qtmc\nnoncefoundryminer [--algo qtmc] [--list | --preview | --test | --bench SECONDS | --address ADDRESS] [--worker NAME] [--device INDEX] [-o HOST:PORT] [--print-time SECONDS] [--no-tune] [--portable] [--seconds LIMIT]\nDev fee {} | TLS default | stratum+tcp:// for plaintext | qtmc/1 only",pool::FEE_POLICY);
+                println!("NonceFoundry Miner\n\
+                    noncefoundryminer -a ALGO --address ADDRESS [--worker NAME] [-o HOST:PORT] [options]\n\n\
+                    Algorithms\n  qtmc      QTMC on AMD / NVIDIA GPU (OpenCL), qtmc/1, TLS by default\n  \
+                    varv      VARV Yespower on CPU, Stratum V1\n  bi3       BI3 Yespower on CPU, Stratum V1\n  \
+                    yespower  Custom Yespower 1.0 on CPU: --param-n N --param-r R [--param-key KEY] -o HOST:PORT\n\n\
+                    GPU  --device INDEX --list --no-tune --portable\n\
+                    CPU  --threads N (default: as many as fit in the L3 cache)\n\
+                    All  --test --bench SECONDS --print-time SECONDS --seconds LIMIT --preview\n\
+                    Pools: stratum+ssl:// or stratum+tcp://. Without a scheme QTMC uses TLS and Yespower uses TCP.\n\
+                    Dev fee {}", pool::FEE_POLICY);
                 return Ok(());
             }
             _ => bail!("Unknown option {a}"),
         }
     }
-    let pool = pool::Pool::parse(&endpoint)?;
+    let coin = if algo == "yespower" {
+        let key: &'static str = Box::leak(key.unwrap_or_default().into_boxed_str());
+        let params = cpu::Params {
+            n: n.context("yespower needs --param-n")?,
+            r: r.context("yespower needs --param-r")?,
+            key,
+        };
+        params.validate()?;
+        ensure!(endpoint.is_some(), "yespower needs a pool: -o HOST:PORT");
+        pool::custom_yespower(params)
+    } else {
+        ensure!(
+            n.is_none() && r.is_none() && key.is_none(),
+            "--param-* options apply to -a yespower only"
+        );
+        coin_by_name(&algo).context("Supported algorithms: qtmc, varv, bi3, yespower")?
+    };
+    let worker = worker.unwrap_or_else(|| if coin.cpu() { "cpu" } else { "gpu" }.to_owned());
+    let pool = pool::Pool::parse_with(
+        endpoint.as_deref().unwrap_or(coin.default_pool),
+        !coin.cpu(),
+    )?;
     if preview {
-        let mut stats = Stats::new("Preview", "rig01", 0, &pool, coin, &addr);
+        let mut stats = Stats::new("Preview", "rig01", 0, &pool, &coin, &addr);
         stats.start = Instant::now() - Duration::from_secs(60);
-        stats.work = 12_600_000_000;
         stats.good = 5;
         stats.ms = 20;
         stats.jobs = 30;
         stats.block = 12345;
-        stats.credited = 12884901888.;
-        stats.diff = 2147483648.;
-        stats.chart = VecDeque::from([120., 150., 200., 202., 215., 185., 205., 212., 210.]);
+        let rate = if coin.cpu() { 4_200. } else { 210e6 };
+        stats.work = (rate * 60.) as u64;
+        stats.credited = rate * 61.;
+        stats.diff_text = if coin.cpu() { "0.0625".into() } else { "2.15G".into() };
+        let scale = stats.unit.0;
+        stats.chart = VecDeque::from([0.6, 0.75, 0.95, 1.0, 0.97, 0.9, 1.0, 1.01, 1.0].map(|x| x * rate / scale));
         stats.ansi = true;
         stats.event("PREVIEW    Example data / offline");
-        println!(
-            "{}",
-            dashboard::frame(
-                &stats,
-                "Example GPU",
-                0,
-                "Preview",
-                [210., 209., 210.],
-                90,
-                24
-            )
-        );
+        let r = rate / stats.unit.0;
+        println!("{}", dashboard::frame(&stats, if coin.cpu() { "Example CPU" } else { "Example GPU" }, 0, "Preview", [r, r, r], 90, 24));
         return Ok(());
     }
-    let devices = gpu::devices().context("Check your OpenCL loader and AMD or NVIDIA driver")?;
-    for (i, d) in devices.iter().enumerate() {
-        println!("[{i}] {}", d.name()?)
-    }
-    if list {
-        return Ok(());
-    }
-    let device = devices
-        .get(idx)
-        .context("No matching AMD or NVIDIA GPU. Check the OpenCL driver and --device index.")?;
-    if !test && bench == 0 {
-        if addr.is_empty() {
-            print!("Public QTMC payout address > ");
-            io::stdout().flush()?;
-            io::stdin().read_line(&mut addr)?;
-            addr = addr.trim().to_owned();
+    let built = match coin.algo {
+        pool::Algo::Qtmc => {
+            let devices = gpu::devices().context("Check your OpenCL loader and AMD or NVIDIA driver")?;
+            for (i, d) in devices.iter().enumerate() {
+                println!("[{i}] {}", d.name()?)
+            }
+            if list {
+                return Ok(());
+            }
+            let device = devices
+                .get(idx)
+                .context("No matching AMD or NVIDIA GPU. Check the OpenCL driver and --device index.")?;
+            if !test && bench == 0 {
+                check_login(&coin, &mut addr, &worker)?;
+            }
+            let g = Gpu::select(device, portable, tune)?;
+            if test {
+                return Ok(());
+            }
+            let mut g = g;
+            let bus = match device.vendor_id()? {
+                0x10de => device.pci_bus_id_nv().ok(),
+                0x1002 => device.pci_bus_id_amd().ok(),
+                _ => None,
+            };
+            if bench > 0 {
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = stop.clone();
+                ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+                let start = Instant::now();
+                let mut n = 0u64;
+                while start.elapsed().as_secs() < bench && !stop.load(Ordering::Relaxed) {
+                    g.scan(n & 0xffffffff, g.batch, false)?;
+                    n += g.batch as u64;
+                }
+                println!("Benchmark {:.3} MH/s", n as f64 / start.elapsed().as_secs_f64() / 1e6);
+                return Ok(());
+            }
+            (Engine::Gpu(g), bus)
         }
-        ensure!(valid(&addr), "Invalid QTMC address");
-        ensure!(
-            (1..=32).contains(&worker.len())
-                && worker
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "Invalid worker"
-        );
-    }
-    let mut g = Gpu::select(device, portable, tune)?;
-    if test {
-        return Ok(());
-    }
+        pool::Algo::Yespower(params) => {
+            let threads = threads.unwrap_or_else(|| cpu::auto_threads(&params));
+            println!("[cpu] {} logical CPUs · {} threads · Yespower 1.0 {}", cpu::default_threads(), threads, params.label());
+            if list {
+                return Ok(());
+            }
+            let mut h = cpu::Hasher::new()?;
+            let header: [u8; 80] = std::array::from_fn(|i| i as u8);
+            let digest = hex::encode(h.hash(&params, &header)?);
+            let expected = match coin.symbol {
+                "varv" => Some("757a410daff6f040692bdb64ff06bf6f00b95de24b9616f66e70ef6c7087e1e3"),
+                "bi3" => Some("0a4d406fce572a075a0425fab49e993b3bcdcf2bf68af6a7c93986ab192b4a31"),
+                _ => None,
+            };
+            ensure!(expected.is_none_or(|e| e == digest), "Yespower self-test failed");
+            println!("Self-test {} {}", coin.name, if expected.is_some() { "OK" } else { "hash computed" });
+            if test {
+                return Ok(());
+            }
+            if bench == 0 {
+                check_login(&coin, &mut addr, &worker)?;
+            }
+            let miner = cpu::Miner::start(params, threads)?;
+            if bench > 0 {
+                let job = cpu::Job::parse(&json!(["bench", "00".repeat(32), "00", "00", [], "20000000", "1e00ffff", "00000000", true]))?;
+                miner.set(Some(Arc::new(cpu::Work { generation: 1, job, extranonce1: vec![0; 4], extranonce2_size: 4, target: [0; 32] })));
+                let start = Instant::now();
+                sleep(Duration::from_secs(bench)).await;
+                let n = miner.hashes.load(Ordering::Relaxed);
+                println!("Benchmark {:.2} kH/s ({threads} threads)", n as f64 / start.elapsed().as_secs_f64() / 1e3);
+                return Ok(());
+            }
+            (Engine::Cpu(miner, 0), None)
+        }
+    };
+    let (mut engine, bus) = built;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
-    if bench > 0 {
-        let start = Instant::now();
-        let mut n = 0u64;
-        while start.elapsed().as_secs() < bench && !stop.load(Ordering::Relaxed) {
-            g.scan(n & 0xffffffff, g.batch, false)?;
-            n += g.batch as u64;
-        }
-        println!(
-            "Benchmark {:.3} MH/s",
-            n as f64 / start.elapsed().as_secs_f64() / 1e6
-        );
-        return Ok(());
-    }
-    let fee_pool = pool::Pool::parse(coin.default_pool)?;
-    let mut cycle = pool::Cycle::default();
-    let mut stats = Stats::new(&g.name, &worker, idx, &pool, coin, &addr);
+    // Custom Yespower coins have no developer fee, so their fee endpoint is never used.
+    let fee_pool = pool::Pool::parse_with(
+        if coin.default_pool.is_empty() { pool::QTMC.default_pool } else { coin.default_pool },
+        !coin.cpu(),
+    )?;
+    let mut cycle = pool::Cycle::new(coin.unit);
+    let device_name = match &engine {
+        Engine::Gpu(g) => g.name.clone(),
+        Engine::Cpu(m, _) => format!("{} CPU threads", m.threads()),
+    };
+    let mut stats = Stats::new(&device_name, &worker, idx, &pool, &coin, &addr);
     let dev = stats.fee_recipient.map(|address| format!("{address}.dev"));
-    println!("Pool {} | Dev fee {}", stats.endpoint, stats.fee_label());
+    println!("{} | Pool {} | Dev fee {}", coin.name, stats.endpoint, stats.fee_label());
     if dev.is_some() {
         println!("Developer work: {} (PPLNS)", fee_pool.label());
     }
-    stats.bus = match device.vendor_id()? {
-        0x10de => device.pci_bus_id_nv().ok(),
-        0x1002 => device.pci_bus_id_amd().ok(),
-        _ => None,
-    };
+    stats.bus = bus;
     stats.print_every = Duration::from_secs(print_time);
     if stats.ansi {
         print!("\x1b[2J\x1b[H");
@@ -602,15 +839,18 @@ async fn main() -> Result<()> {
         } else {
             "User / connecting"
         });
+        let run = async {
+            match &mut engine {
+                Engine::Gpu(g) => session(g, account, &mut stats, &stop, endpoint, budget).await,
+                Engine::Cpu(m, generation) => cpu_session(m, account, &mut stats, &stop, endpoint, budget, generation).await,
+            }
+        };
         let result = if cycle.donation {
-            timeout(
-                Duration::from_secs(180),
-                session(&mut g, account, &mut stats, &stop, endpoint, budget),
-            )
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("fee timeout")))
+            timeout(Duration::from_secs(180), run)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("fee timeout")))
         } else {
-            session(&mut g, account, &mut stats, &stop, endpoint, budget).await
+            run.await
         };
         if dev.is_some() {
             cycle.advance(stats.work - before, result.is_err());
@@ -625,7 +865,7 @@ async fn main() -> Result<()> {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                stats.show(&g.name, 0, "Reconnecting");
+                stats.show(&device_name, 0, "Reconnecting");
                 sleep(Duration::from_millis(100)).await;
             }
         }
@@ -633,6 +873,25 @@ async fn main() -> Result<()> {
     println!("\nStopped. Accepted {}  Rejected {}", stats.good, stats.bad);
     Ok(())
 }
+
+fn check_login(coin: &pool::Coin, addr: &mut String, worker: &str) -> Result<()> {
+    if addr.is_empty() {
+        print!("Public {} payout address > ", coin.name);
+        io::stdout().flush()?;
+        io::stdin().read_line(addr)?;
+        *addr = addr.trim().to_owned();
+    }
+    ensure!(coin.valid_address(addr), "Invalid {} address", coin.name);
+    ensure!(
+        (1..=32).contains(&worker.len())
+            && worker
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid worker"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
